@@ -22629,6 +22629,7 @@ async function supabaseSet(key, value) {
 
 function collectAllState() {
     var out = { entries: localLoad() };
+    try { out.deletedKeys = JSON.parse(localStorage.getItem('diary_deleted_v1') || '[]'); } catch(e) { out.deletedKeys = []; }
     try { out.todos = JSON.parse(localStorage.getItem(TODO_KEY) || '[]'); } catch(e) { out.todos = []; }
     try { out.reminder = localStorage.getItem(REMINDER_KEY) || ''; } catch(e) { out.reminder = ''; }
     try { out.manualTags = JSON.parse(localStorage.getItem(MANUAL_TAGS_KEY) || '[]'); } catch(e) { out.manualTags = []; }
@@ -22649,6 +22650,7 @@ function applyStateToLocal(st) {
     try { if (st.notesData !== undefined) localStorage.setItem(NOTES_KEY, JSON.stringify(st.notesData)); } catch(e) {}
     try { if (st.planData !== undefined) localStorage.setItem(PLAN_KEY, JSON.stringify(st.planData)); } catch(e) {}
     try { if (st.photosData !== undefined) localStorage.setItem(PHOTOS_KEY, JSON.stringify(st.photosData)); } catch(e) {}
+    try { if (Array.isArray(st.deletedKeys)) localStorage.setItem('diary_deleted_v1', JSON.stringify(st.deletedKeys)); } catch(e) {}
 }
 
 let sbPushTimer = null;
@@ -22764,12 +22766,22 @@ function mergeState(local, cloud) {
     if (!cloud || typeof cloud !== 'object') return local;
     var out = {};
     // entries: 按 (ts+date) 合并，同一条保留 text 更长者（防编辑后重复）
+    // 删除墓碑：本地/云端删除记录取并集，命中的条目不再参与合并（防止删掉的记录被云端救回来）
+    var deleted = {};
+    [local.deletedKeys, cloud.deletedKeys].forEach(function(arr) {
+        (arr || []).forEach(function(k) { if (k) deleted[k] = 1; });
+    });
     var byKey = {};
     [local.entries || [], cloud.entries || []].forEach(function(arr) {
         arr.forEach(function(e) {
             if (!e) return;
             var k = (e.ts || '') + '|' + (e.date || '');
-            if (!byKey[k] || (e.text || '').length > (byKey[k].text || '').length) {
+            if (deleted[k]) return;
+            // 文本更长者优先；文本相同则优先没有 base64 图片（已搬去 Cloudinary）的那一版，避免重复上传
+            var cur = byKey[k];
+            var eB64 = (e.images || []).some(function(x) { return typeof x === 'string' && x.indexOf('data:') === 0; });
+            var cB64 = cur ? (cur.images || []).some(function(x) { return typeof x === 'string' && x.indexOf('data:') === 0; }) : false;
+            if (!cur || (e.text || '').length > (cur.text || '').length || (cB64 && !eB64)) {
                 byKey[k] = e;
             }
         });
@@ -22777,6 +22789,7 @@ function mergeState(local, cloud) {
     var entries = Object.keys(byKey).map(function(k) { return byKey[k]; });
     entries.sort(function(a, b) { return (a.ts || 0) - (b.ts || 0); });
     out.entries = entries;
+    out.deletedKeys = Object.keys(deleted).slice(-500);
     // 数组字段: 取更长的一方（防空覆盖）
     ['todos', 'manualTags', 'notesData', 'planData', 'photosData'].forEach(function(f) {
         var l = Array.isArray(local[f]) ? local[f] : [];
@@ -22853,7 +22866,8 @@ async function initSupabaseSync() {
             console.log('[supabase] first-time upload done');
         }
         sbReady = true;
-        startSupabasePolling();
+startSupabasePolling();
+setTimeout(function() { try { migrateBase64Images(); } catch(e) {} }, 1200);
                 consumeInbox();
         saveHourlySnapshot();
         } catch(e) {
@@ -24488,6 +24502,56 @@ const FIREBASE_CONFIG = {
 
         function localSave(entries) { localStorage.setItem(LOCAL_KEY, JSON.stringify(entries));
             scheduleSupabasePush(); }
+        /* ================================================================
+        //  一次性迁移：历史记录里以 base64 存在 localStorage 的图片搬到 Cloudinary
+        //  （base64 会把 5MB 配额顶满，导致之后带图保存直接报「保存失败」）
+        // ================================================================ */
+        let migRunning = false;
+        async function migrateBase64Images() {
+            if (migRunning) return;
+            var all = localLoad();
+            var hasB64 = all.some(function(e) {
+                return (e.images || []).some(function(x) { return typeof x === 'string' && x.indexOf('data:image/') === 0; });
+            });
+            if (!hasB64) return;
+            migRunning = true;
+            if (typeof toast === 'function') toast('⏳ 正在把旧图片搬到云端，请稍候…');
+            var moved = 0, failed = 0;
+            try {
+                for (var i = 0; i < all.length; i++) {
+                    var imgs = all[i].images || [];
+                    var changed = false;
+                    for (var j = 0; j < imgs.length; j++) {
+                        var raw = imgs[j];
+                        if (typeof raw !== 'string' || raw.indexOf('data:image/') !== 0) continue;
+                        try {
+                            var blob = await (await fetch(raw)).blob();
+                            var ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+                            var file = new File([blob], 'old.' + ext, { type: blob.type || 'image/jpeg' });
+                            imgs[j] = await uploadToCloudinary(file);
+                            changed = true;
+                            moved++;
+                        } catch (e) {
+                            failed++;
+                            console.warn('base64 图片迁移失败，保留原样:', e);
+                        }
+                    }
+                    if (changed) {
+                        // 逐条落盘，中途关掉页面也不会白搬
+                        try { localStorage.setItem(LOCAL_KEY, JSON.stringify(all)); } catch (e) {}
+                    }
+                }
+                if (moved) {
+                    invalidateEntriesCache();
+                    try { await pushAllToSupabase(); } catch (e) {}
+                    console.log('[migrate] base64 images moved:', moved, 'failed:', failed);
+                    if (typeof toast === 'function') toast('🖼 已把 ' + moved + ' 张旧图片搬到云端');
+                    if (typeof renderCalendar === 'function') { try { renderCalendar(); } catch (e) {} }
+                }
+            } catch (e) { console.warn('migrate error', e); }
+            migRunning = false;
+        }
+
 
 
 
@@ -25346,27 +25410,18 @@ const FIREBASE_CONFIG = {
 
 
             } else {
-
-
-
-                entry.id = 'local_' + ts;
-
-
-
-
-
-
-
-                entry.images = images.map(function(i) { return i.dataUrl; });
-
-
-
-
-                    entry.id = entryId || ('local_' + ts);
-
-                    entry.images = (origImages || []).concat(images.map(function(i) { return i.dataUrl; }));
-
-                    var all = localLoad();
+                // Supabase 模式：图片先上传 Cloudinary，只把短 URL 存进 localStorage
+                // （以前直接存 base64，日记多了会撞 5MB 配额，保存时报「保存失败」）
+                var upUrls = [];
+                for (var ui = 0; ui < images.length; ui++) {
+                    var upUrl = null;
+                    try { upUrl = await uploadToCloudinary(images[ui].file); }
+                    catch (eUp) { console.warn('Cloudinary upload failed, fallback to base64:', eUp); }
+                    upUrls.push(upUrl || images[ui].dataUrl);
+                }
+                entry.id = entryId || ('local_' + ts);
+                entry.images = (origImages || []).concat(upUrls);
+                var all = localLoad();
 
                     if (entryId) {
                         for (var k = 0; k < all.length; k++) {
@@ -25450,25 +25505,15 @@ const FIREBASE_CONFIG = {
 
 
             } else {
-
-
-
-                var all = localLoad().filter(function(e) { return e.id !== entryId; });
-
-
-
-
-
-
-
+                var prev = localLoad();
+                var tomb = [];
+                try { tomb = JSON.parse(localStorage.getItem('diary_deleted_v1') || '[]'); } catch(e) { tomb = []; }
+                prev.forEach(function(e) {
+                    if (e.id === entryId) tomb.push((e.ts || '') + '|' + (e.date || ''));
+                });
+                try { localStorage.setItem('diary_deleted_v1', JSON.stringify(Array.isArray(tomb) ? tomb.slice(-500) : [])); } catch(e) {}
+                var all = prev.filter(function(e) { return e.id !== entryId; });
                 localSave(all);
-
-
-
-
-
-
-
             }
 
 
@@ -41844,24 +41889,33 @@ window.renderNotes = function() {
             if (!files || files.length === 0) return;
             var caption = document.getElementById('photoCaptionInput').value.trim();
             var list = Array.prototype.slice.call(files);
-            toast('⏳ 正在压缩图片…');
-            Promise.all(list.map(compressPhotoImage)).then(function(dataUrls) {
-                var photos = loadPhotos();
-                for (var i = 0; i < dataUrls.length; i++) {
-                    photos.push({ src: dataUrls[i], caption: caption || '', createdAt: Date.now() });
-                }
+            toast('⏳ 正在压缩并上传图片…');
+            (async function() {
                 try {
+                    var photos = loadPhotos();
+                    var added = 0;
+                    for (var i = 0; i < list.length; i++) {
+                        var src = null;
+                        try {
+                            var c = await compressImage(list[i], 1600, 0.8);
+                            src = await uploadToCloudinary(c.file);
+                        } catch (e1) { console.warn('照片上传失败，退回本地压缩:', e1); }
+                        if (!src) {
+                            try { src = await compressPhotoImage(list[i]); } catch (e2) { console.warn(e2); }
+                        }
+                        if (!src) continue;
+                        photos.push({ src: src, caption: caption || '', createdAt: Date.now() });
+                        added++;
+                    }
+                    if (!added) { toast('❌ 图片处理失败'); return; }
                     savePhotos(photos);
-                } catch(e) {
-                    toast('⚠️ 存储空间不足，图片可能未全部保存');
-                    return;
+                    closePhotoModal();
+                    renderPhotos();
+                    toast('✅ 已添加 ' + added + ' 张照片');
+                } catch (e) {
+                    toast('❌ 图片处理失败');
                 }
-                closePhotoModal();
-                renderPhotos();
-                toast('✅ 已添加 ' + dataUrls.length + ' 张照片');
-            }).catch(function() {
-                toast('❌ 图片处理失败');
-            });
+            })();
         }
 
         function addPhotoByUrl() {
