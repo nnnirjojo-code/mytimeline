@@ -22542,7 +22542,10 @@ border-radius: var(--radius);
 
 
 
-        const CORRECT_PASSWORD = 'jojo';
+        // 密码不再明文保存：只存 PBKDF2-SHA256 的派生值（加盐、15 万次迭代），源码和数据里都没有原文
+        const PASSWORD_SALT = '9ffdac1cb85c3e18c5febb8388ffe7b0';
+        const PASSWORD_ITER = 150000;
+        const PASSWORD_HASH = '9d9bf795a8ae1e0bf8e67b0acde160ab0a962bafff9fdb7362cd6b70b5b4217c';
 
 
 
@@ -22550,7 +22553,17 @@ border-radius: var(--radius);
 
 
 
-        function checkPassword(input) { return input === CORRECT_PASSWORD; }
+        async function hashPassword(pw) {
+            var enc = new TextEncoder();
+            var key = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+            var bits = await crypto.subtle.deriveBits(
+                { name: 'PBKDF2', salt: enc.encode(PASSWORD_SALT), iterations: PASSWORD_ITER, hash: 'SHA-256' },
+                key, 256);
+            return Array.prototype.map.call(new Uint8Array(bits), function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+        }
+        async function checkPassword(input) {
+            try { return (await hashPassword(input)) === PASSWORD_HASH; } catch(e) { return false; }
+        }
         // 记住这台设备：输过一次密码后，本浏览器以后免密直接进入（每台设备单独记）
         const DEVICE_UNLOCK_KEY = 'jojo_device_unlocked_v1';
         function deviceUnlocked() {
@@ -39422,12 +39435,9 @@ const FIREBASE_CONFIG = {
 
 
 
-            document.getElementById('unlockBtn').addEventListener('click', function() {
-
-
-
+            document.getElementById('unlockBtn').addEventListener('click', async function() {
                 var input = document.getElementById('passwordInput').value;
-                if (checkPassword(input)) {
+                if (await checkPassword(input)) {
                     rememberDevice();
                     unlockApp();
 
